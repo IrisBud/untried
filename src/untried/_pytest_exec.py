@@ -27,6 +27,7 @@ def _write_trace(output_path: Path, state: RuntimeState, exit_code: int) -> None
 def main(argv: list[str] | None = None) -> int:
     raw_root = os.environ.get("UNTRIED_PROJECT_ROOT")
     raw_out = os.environ.get("UNTRIED_TRACE_OUT")
+    block_network = os.environ.get("UNTRIED_BLOCK_NETWORK") == "1"
 
     if not raw_root or not raw_out:
         sys.stderr.write(
@@ -41,6 +42,11 @@ def main(argv: list[str] | None = None) -> int:
     cwd_str = str(project_root)
     if cwd_str not in sys.path:
         sys.path.insert(0, cwd_str)
+
+    if block_network:
+        from untried.network import install_network_guard
+
+        install_network_guard()
 
     state = install_runtime_hooks(project_root)
 
