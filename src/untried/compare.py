@@ -205,11 +205,35 @@ def _extract_dict_keys(node: ast.expr) -> tuple[str, ...] | None:
     return None
 
 
+def _is_environ_expr(
+    node: ast.expr,
+    *,
+    environ_names: set[str],
+    environ_attrs: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "os"
+        and node.attr == "environ"
+    ):
+        return True
+    if isinstance(node, ast.Name) and node.id in environ_names:
+        return True
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in {"self", "cls"}
+        and node.attr in environ_attrs
+    )
+
+
 def _extract_direct_env_read(
     node: ast.expr,
     *,
     getenv_names: set[str],
     environ_names: set[str],
+    environ_attrs: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[str, str | None] | None:
     """Detect direct ``os.getenv`` / ``os.environ`` reads, returning ``(env_name, default)``."""
     # Unwrap `.lower()`, `.strip()`, etc.
@@ -220,13 +244,19 @@ def _extract_direct_env_read(
         and not node.args
     ):
         return _extract_direct_env_read(
-            node.func.value, getenv_names=getenv_names, environ_names=environ_names
+            node.func.value,
+            getenv_names=getenv_names,
+            environ_names=environ_names,
+            environ_attrs=environ_attrs,
         )
 
     # Unwrap `os.getenv("X") or "fallback"`.
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) >= 2:
         inner = _extract_direct_env_read(
-            node.values[0], getenv_names=getenv_names, environ_names=environ_names
+            node.values[0],
+            getenv_names=getenv_names,
+            environ_names=environ_names,
+            environ_attrs=environ_attrs,
         )
         if inner is not None:
             env_name, default = inner
@@ -242,7 +272,10 @@ def _extract_direct_env_read(
         and len(node.args) == 1
     ):
         return _extract_direct_env_read(
-            node.args[0], getenv_names=getenv_names, environ_names=environ_names
+            node.args[0],
+            getenv_names=getenv_names,
+            environ_names=environ_names,
+            environ_attrs=environ_attrs,
         )
 
     # `os.getenv("VAR", "default")` or `getenv("VAR", "default")`
@@ -263,16 +296,13 @@ def _extract_direct_env_read(
                             default = _const_to_str(kw.value)
                 return key, default
 
-        # `os.environ.get("VAR", "default")` / `environ.get(...)` / `pop` / `setdefault`
+        # `os.environ.get("VAR", "default")` / `environ.get(...)` / `self._environ.get(...)`
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "pop", "setdefault"}:
             target = node.func.value
-            is_environ = (
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id == "os"
-                and target.attr == "environ"
-            ) or (isinstance(target, ast.Name) and target.id in environ_names)
-            if is_environ and node.args:
+            if (
+                _is_environ_expr(target, environ_names=environ_names, environ_attrs=environ_attrs)
+                and node.args
+            ):
                 key = _const_to_str(node.args[0])
                 if key is not None:
                     default = _const_to_str(node.args[1]) if len(node.args) >= 2 else None
@@ -282,16 +312,10 @@ def _extract_direct_env_read(
                                 default = _const_to_str(kw.value)
                     return key, default
 
-    # `os.environ["VAR"]` or `environ["VAR"]`
+    # `os.environ["VAR"]` or `environ["VAR"]` or `self._environ["VAR"]`
     if isinstance(node, ast.Subscript):
         target = node.value
-        is_environ = (
-            isinstance(target, ast.Attribute)
-            and isinstance(target.value, ast.Name)
-            and target.value.id == "os"
-            and target.attr == "environ"
-        ) or (isinstance(target, ast.Name) and target.id in environ_names)
-        if is_environ:
+        if _is_environ_expr(target, environ_names=environ_names, environ_attrs=environ_attrs):
             key = _const_to_str(node.slice)
             if key is not None:
                 return key, None
@@ -638,6 +662,8 @@ class _Scope:
     local_dicts: dict[str, tuple[str, ...]]
     getter_to_env: dict[str, str]
     module_aliases: dict[str, str]
+    environ_names: set[str]
+    environ_attrs: set[str]
 
     def child(self) -> _Scope:
         return _Scope(
@@ -646,6 +672,8 @@ class _Scope:
             local_dicts=dict(self.local_dicts),
             getter_to_env=dict(self.getter_to_env),
             module_aliases=dict(self.module_aliases),
+            environ_names=set(self.environ_names),
+            environ_attrs=set(self.environ_attrs),
         )
 
 
@@ -692,7 +720,12 @@ def _resolve_expr_to_env(
             scope.var_to_env[node.target.id] = env_name
         return env_name
 
-    direct = _extract_direct_env_read(node, getenv_names=getenv_names, environ_names=environ_names)
+    direct = _extract_direct_env_read(
+        node,
+        getenv_names=getenv_names,
+        environ_names=scope.environ_names,
+        environ_attrs=scope.environ_attrs,
+    )
     if direct is not None:
         env_name, default = direct
         acc = accumulators.setdefault(env_name, _DomainAccumulator(env_name))
@@ -840,6 +873,8 @@ def _analyze_file(
         local_dicts=dict(index.dicts_by_file.get(pf.rel_path, {})),
         getter_to_env={},
         module_aliases={},
+        environ_names=set(environ_names),
+        environ_attrs=set(),
     )
 
     # Seed module scope from imports and same-file exports.
@@ -886,7 +921,10 @@ def _analyze_file(
     def inspect_expr(expr: ast.expr, scope: _Scope) -> None:
         # Ensure direct env reads anywhere inside expressions are registered.
         direct = _extract_direct_env_read(
-            expr, getenv_names=getenv_names, environ_names=environ_names
+            expr,
+            getenv_names=getenv_names,
+            environ_names=scope.environ_names,
+            environ_attrs=scope.environ_attrs,
         )
         if direct is not None:
             env_name, default = direct
@@ -1011,6 +1049,11 @@ def _analyze_file(
         for stmt in stmts:
             if isinstance(stmt, ast.Assign):
                 inspect_expr(stmt.value, scope)
+                is_env_alias = _is_environ_expr(
+                    stmt.value,
+                    environ_names=scope.environ_names,
+                    environ_attrs=scope.environ_attrs,
+                )
                 env_name = _resolve_expr_to_env(
                     stmt.value,
                     scope=scope,
@@ -1029,16 +1072,40 @@ def _analyze_file(
                 )
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
+                        if is_env_alias:
+                            scope.environ_names.add(tgt.id)
                         if env_name is not None:
                             scope.var_to_env[tgt.id] = env_name
                         if dict_keys is not None:
                             scope.local_dicts[tgt.id] = dict_keys
                         if settings_cls is not None:
                             scope.var_to_settings[tgt.id] = settings_cls
+                    elif (
+                        is_env_alias
+                        and isinstance(tgt, ast.Attribute)
+                        and isinstance(tgt.value, ast.Name)
+                        and tgt.value.id in {"self", "cls"}
+                    ):
+                        scope.environ_attrs.add(tgt.attr)
 
             elif isinstance(stmt, ast.AnnAssign):
                 if stmt.value is not None:
                     inspect_expr(stmt.value, scope)
+                    is_env_alias = _is_environ_expr(
+                        stmt.value,
+                        environ_names=scope.environ_names,
+                        environ_attrs=scope.environ_attrs,
+                    )
+                    if is_env_alias:
+                        if isinstance(stmt.target, ast.Name):
+                            scope.environ_names.add(stmt.target.id)
+                            scope.environ_attrs.add(stmt.target.id)
+                        elif (
+                            isinstance(stmt.target, ast.Attribute)
+                            and isinstance(stmt.target.value, ast.Name)
+                            and stmt.target.value.id in {"self", "cls"}
+                        ):
+                            scope.environ_attrs.add(stmt.target.attr)
                     env_name = _resolve_expr_to_env(
                         stmt.value,
                         scope=scope,
@@ -1103,6 +1170,26 @@ def _analyze_file(
 
             elif isinstance(stmt, ast.ClassDef):
                 cls_scope = scope.child()
+                for cls_stmt in stmt.body:
+                    if isinstance(cls_stmt, ast.Assign) and _is_environ_expr(
+                        cls_stmt.value,
+                        environ_names=cls_scope.environ_names,
+                        environ_attrs=cls_scope.environ_attrs,
+                    ):
+                        for tgt in cls_stmt.targets:
+                            if isinstance(tgt, ast.Name):
+                                cls_scope.environ_attrs.add(tgt.id)
+                    elif (
+                        isinstance(cls_stmt, ast.AnnAssign)
+                        and cls_stmt.value is not None
+                        and isinstance(cls_stmt.target, ast.Name)
+                        and _is_environ_expr(
+                            cls_stmt.value,
+                            environ_names=cls_scope.environ_names,
+                            environ_attrs=cls_scope.environ_attrs,
+                        )
+                    ):
+                        cls_scope.environ_attrs.add(cls_stmt.target.id)
                 inspect_stmts(stmt.body, cls_scope)
 
             elif isinstance(stmt, ast.If):

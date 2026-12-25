@@ -267,3 +267,32 @@ def test_compare_watch_and_static_computes_untried_values(tmp_path: Path) -> Non
     assert rep.untried_values == ("live",)
     assert rep.safe_to_try is True
     assert rep.sensitive is False
+
+
+def test_extracts_through_environ_aliases(tmp_path: Path) -> None:
+    _write_project(
+        tmp_path,
+        {
+            "src/console.py": (
+                "import os\n"
+                "from collections.abc import Mapping\n"
+                "\n"
+                "class Console:\n"
+                "    _environ: Mapping[str, str] = os.environ\n"
+                "\n"
+                "    def detect(self) -> bool:\n"
+                "        color = self._environ.get('COLORTERM', '').strip().lower()\n"
+                "        if color in ('truecolor', '24bit'):\n"
+                "            return True\n"
+                "        environ = self._environ\n"
+                "        tty = environ.get('TTY_COMPATIBLE', '')\n"
+                "        return tty == '1' or tty == '0'\n"
+            ),
+        },
+    )
+
+    domains = analyze_project(tmp_path)
+    assert domains["COLORTERM"].domain_known is True
+    assert set(domains["COLORTERM"].values) == {"", "truecolor", "24bit"}
+    assert domains["TTY_COMPATIBLE"].domain_known is True
+    assert set(domains["TTY_COMPATIBLE"].values) == {"", "0", "1"}
