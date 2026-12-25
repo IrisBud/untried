@@ -1,0 +1,18 @@
+[project]
+name = "sample-app"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.untried]
+source_paths = ["src"]
+safe_to_try = [
+    "PAYMENT_MODE",
+    "STORAGE_BACKEND",
+    "CACHE_BACKEND",
+    "APP_LANG",
+    "APP_LOG_FORMAT",
+]
