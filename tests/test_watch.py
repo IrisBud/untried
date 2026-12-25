@@ -278,3 +278,34 @@ def test_watch_supports_environ_getitem_and_contains_without_duplicates(tmp_path
     assert len(tier_reads) == 2
     assert {r.source_api for r in tier_reads} == {"os.environ in", "os.environ[]"}
     assert all(r.value == "pro" for r in tier_reads)
+
+
+def test_watch_does_not_inject_extra_frame_into_import_errors(tmp_path: Path) -> None:
+    """Regression test: frameworks like Flask inspect tb.tb_next on ImportError."""
+    _write_project(
+        tmp_path,
+        {
+            "app/loader.py": (
+                "import sys\n"
+                "def try_import_missing() -> bool:\n"
+                "    try:\n"
+                "        __import__('definitely_nonexistent_module_xyz')\n"
+                "    except ImportError:\n"
+                "        tb = sys.exc_info()[2]\n"
+                "        assert tb is not None\n"
+                "        return tb.tb_next is None\n"
+                "    return False\n"
+            ),
+            "tests/test_loader.py": (
+                "from app.loader import try_import_missing\n"
+                "def test_missing_module_traceback_depth():\n"
+                "    assert try_import_missing() is True\n"
+            ),
+        },
+    )
+
+    result = run_watch(tmp_path)
+    assert result.pytest_exit_code == 0
+    assert result.test_outcomes == {
+        "tests/test_loader.py::test_missing_module_traceback_depth": "passed",
+    }

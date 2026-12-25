@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import builtins
+import importlib
+import importlib.util
 import inspect
 import os
 import sys
@@ -58,7 +59,6 @@ _RAW_SETITEM: Any = os._Environ.__setitem__
 _RAW_DELITEM: Any = os._Environ.__delitem__
 _RAW_CONTAINS: Any = os._Environ.__contains__
 _RAW_GETENV: Any = os.getenv
-_RAW_IMPORT: Any = builtins.__import__
 
 
 def get_state() -> RuntimeState | None:
@@ -410,22 +410,19 @@ def _patch_pydantic_settings() -> None:
     state._pydantic_patched = True
 
 
-def _wrapped_import(
-    name: str,
-    globals: Any = None,
-    locals: Any = None,
-    fromlist: Any = (),
-    level: int = 0,
-) -> Any:
-    mod = _RAW_IMPORT(name, globals, locals, fromlist, level)
+def _maybe_patch_pydantic_settings() -> None:
+    """Eagerly patch pydantic_settings if installed, avoiding builtins.__import__ hooks."""
     state = _STATE
-    if (
-        state is not None
-        and not state._pydantic_patched
-        and "pydantic_settings.sources" in sys.modules
-    ):
-        _patch_pydantic_settings()
-    return mod
+    if state is None or state._pydantic_patched:
+        return
+    if "pydantic_settings.sources" not in sys.modules:
+        if importlib.util.find_spec("pydantic_settings") is None:
+            return
+        try:
+            importlib.import_module("pydantic_settings.sources")
+        except Exception:
+            return
+    _patch_pydantic_settings()
 
 
 def install_runtime_hooks(project_root: Path) -> RuntimeState:
@@ -444,10 +441,7 @@ def install_runtime_hooks(project_root: Path) -> RuntimeState:
         environ_cls.__delitem__ = _wrapped_delitem
         environ_cls.pop = _wrapped_pop
         environ_cls.setdefault = _wrapped_setdefault
-        builtins.__import__ = _wrapped_import
         _INSTALLED = True
 
-    if "pydantic_settings.sources" in sys.modules:
-        _patch_pydantic_settings()
-
+    _maybe_patch_pydantic_settings()
     return state
