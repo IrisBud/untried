@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from untried._runtime import RuntimeState, classify_source_file
+
+
+def _canonical_nodeid(item: pytest.Item, project_root: Path) -> str:
+    """Return a project-root-relative pytest node ID regardless of pytest rootdir."""
+    try:
+        rel_file = Path(str(item.path)).resolve().relative_to(project_root).as_posix()
+    except ValueError:
+        return str(item.nodeid)
+    _, sep, rest = str(item.nodeid).partition("::")
+    return f"{rel_file}::{rest}" if sep else rel_file
 
 
 def _classify_exception(
@@ -127,7 +138,8 @@ class UntriedPytestPlugin:
         config: pytest.Config,
         items: list[pytest.Item],
     ) -> None:
-        self._state.collected_tests = [item.nodeid for item in items]
+        root = self._state.project_root
+        self._state.collected_tests = [_canonical_nodeid(item, root) for item in items]
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if not report.failed:
@@ -170,15 +182,15 @@ class UntriedPytestPlugin:
         )
 
     def pytest_runtest_setup(self, item: pytest.Item) -> None:
-        self._state.current_nodeid = item.nodeid
+        self._state.current_nodeid = _canonical_nodeid(item, self._state.project_root)
         self._state.current_phase = "setup"
 
     def pytest_runtest_call(self, item: pytest.Item) -> None:
-        self._state.current_nodeid = item.nodeid
+        self._state.current_nodeid = _canonical_nodeid(item, self._state.project_root)
         self._state.current_phase = "call"
 
     def pytest_runtest_teardown(self, item: pytest.Item) -> None:
-        self._state.current_nodeid = item.nodeid
+        self._state.current_nodeid = _canonical_nodeid(item, self._state.project_root)
         self._state.current_phase = "teardown"
 
     @pytest.hookimpl(hookwrapper=True)
@@ -189,7 +201,7 @@ class UntriedPytestPlugin:
     ) -> Generator[None, Any, None]:
         outcome = yield
         rep: pytest.TestReport = outcome.get_result()
-        nodeid = item.nodeid
+        nodeid = _canonical_nodeid(item, self._state.project_root)
 
         if rep.when == "setup":
             if rep.failed:

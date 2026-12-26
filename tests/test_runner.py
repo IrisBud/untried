@@ -253,3 +253,31 @@ def test_runner_respects_empty_safe_to_try_and_max_runs(tmp_path: Path) -> None:
     assert report_limited.summary.executed_runs == 1
     mode_setting = {s.name: s for s in report_limited.settings}["MODE"]
     assert len(mode_setting.trials) == 1
+
+
+def test_runner_normalizes_nodeids_when_pytest_shrinks_rootdir_to_tests(tmp_path: Path) -> None:
+    """Regression test: repos with tests/pytest.ini or tests/conftest.py shift rootdir."""
+    _write_project(
+        tmp_path,
+        {
+            "pkg/cfg.py": (
+                "import os\n"
+                "def get_mode() -> str:\n"
+                "    m = os.getenv('APP_MODE', 'dev')\n"
+                "    if m == 'prod':\n"
+                "        raise RuntimeError('prod crash')\n"
+                "    return m\n"
+            ),
+            "tests/pytest.ini": "[pytest]\n",
+            "tests/test_cfg.py": (
+                "from pkg.cfg import get_mode\ndef test_dev():\n    assert get_mode() == 'dev'\n"
+            ),
+        },
+    )
+
+    cfg = load_config(tmp_path, allow_extra=["APP_MODE"])
+    report = run_pipeline(cfg)
+    setting = {s.name: s for s in report.settings}["APP_MODE"]
+    assert len(setting.trials) == 1
+    assert setting.trials[0].status == "project_crash"
+    assert report.summary.flaky_baseline == 0
