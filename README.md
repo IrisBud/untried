@@ -1,8 +1,14 @@
 # untried
 
+[![CI](https://github.com/Ojasvi-Poonia/untried/actions/workflows/ci.yml/badge.svg)](https://github.com/Ojasvi-Poonia/untried/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
+
 `untried` finds the environment-variable configuration values your `pytest` suite has never tried, then safely tries them.
 
-Ordinary code coverage tells you which lines executed. It does not tell you which settings they executed under. Consider:
+## The problem
+
+Line coverage tells you which lines ran, not which settings they ran under. Take this function:
 
 ```python
 FEES = {"sandbox": 0}
@@ -14,23 +20,25 @@ def calculate_fee() -> tuple[int, str]:
     return fee, label
 ```
 
-Every line is covered when tests only run with the default `"sandbox"`. Yet `"live"` is handled on the next line and missing from `FEES` — a `KeyError` waiting for production.
+If every test runs with the default `"sandbox"`, all three lines execute. The last line shows that `"live"` is a handled value, but `FEES` has no entry for it. Nothing fails until production switches `PAYMENT_MODE=live`.
 
-## How it works
+## How `untried` works
 
-1. **Watch.** Runs your existing `pytest` suite once and records every environment variable read from project code (`os.environ`, `os.getenv`, and `pydantic-settings`), along with file, line, observed value, and owning test (or import-time module).
-2. **Compare.** Statically analyzes your Python source via `ast` (deterministic, offline, no AI) to extract finite candidate values from comparisons (`==`, `!=`, `in`, `not in`), `match` statements, dictionary lookups, `Enum`/`StrEnum`, `Literal` types, and `pydantic-settings` `BaseSettings` classes. When values cannot be determined statically, `untried` reports `unknown` instead of guessing.
-3. **Try.** Re-runs only the affected tests in fresh isolated `pytest` subprocesses—one per untried value—for settings you explicitly allow in `safe_to_try`, with network access blocked by default.
+`untried run` executes three deterministic steps with no AI calls and only `pytest` as a runtime dependency:
 
-## Real example
+1. Watch: runs your existing `pytest` suite once and records every environment variable read from project code (`os.environ`, `os.getenv`, and `pydantic-settings`), along with the file, line, observed value, and owning test or import-time module.
+2. Compare: parses your Python source with `ast` to collect finite candidate values from comparisons (`==`, `!=`, `in`, `not in`), `match` statements, dictionary lookups, `Enum` and `StrEnum` types, `Literal` annotations, and `pydantic-settings` `BaseSettings` classes. If finite values cannot be worked out statically, `untried` reports `unknown` instead of guessing.
+3. Try: for settings you explicitly list in `safe_to_try`, checks the selected tests against the original environment first to catch flakiness, then re-runs only those tests in a fresh `pytest` process per untried value with Python IPv4/IPv6 sockets blocked by default.
 
-This repository includes a small sample project at [`examples/sample_app`](examples/sample_app/) whose normal `pytest` suite passes 6/6 tests. Running:
+## Quick example
+
+This repository includes [`examples/sample_app`](examples/sample_app/), whose regular `pytest` suite passes all 6 tests (`uv run pytest examples/sample_app`). Running:
 
 ```bash
 uv run untried run examples/sample_app
 ```
 
-produces:
+prints:
 
 ```text
 Planning 5 trial run(s) (plus 1 baseline run) across 5 safe setting(s)...
@@ -91,7 +99,7 @@ STRIPE_API_KEY  [blocked: sensitive]
 Summary: 5/5 trial run(s) executed | crashes in project code: 2 | test assertions failed: 1 | could not try: 1 | flaky baseline: 0 | network blocked: 0 | passed: 1
 ```
 
-To inspect the last run again without running tests:
+View the saved report again without re-running tests:
 
 ```bash
 uv run untried report examples/sample_app
@@ -100,7 +108,7 @@ uv run untried report examples/sample_app --format json
 
 ## Installation
 
-Requires Python 3.11 or later. Runtime dependencies: only `pytest` (everything else uses the Python standard library).
+`untried` requires Python 3.11 or later. Its only runtime dependency is `pytest>=8.0`; TOML parsing, AST analysis, JSON output, CLI parsing, and socket blocking all use the standard library.
 
 From source with `uv`:
 
@@ -111,17 +119,17 @@ uv sync
 uv run untried --version
 ```
 
-Or install directly into an existing project environment:
+Or install into an existing project environment with `pip`:
 
 ```bash
-pip install -e /path/to/untried
+pip install git+https://github.com/Ojasvi-Poonia/untried.git
 ```
 
 ## Configuration
 
-Nothing is tried unless you explicitly opt a setting into `safe_to_try`. Running `untried run` with an empty `safe_to_try` executes Watch and Compare only and never changes test results.
+Nothing is tried unless you list the setting in `safe_to_try`. Running `untried run` with an empty `safe_to_try` executes Watch and Compare only and leaves all test results unchanged.
 
-Configure `[tool.untried]` in `pyproject.toml` (or top-level keys in `.untried.toml`):
+Configure `[tool.untried]` in `pyproject.toml` (or use top-level keys in `.untried.toml`):
 
 ```toml
 [tool.untried]
@@ -130,46 +138,77 @@ safe_to_try = ["PAYMENT_MODE", "STORAGE_BACKEND"]
 max_runs = 20
 timeout_seconds = 60
 block_network = true
-fail_on = "crash"  # crash | any-failure | untried | none
+fail_on = "crash" # crash | any-failure | untried | none
 ```
 
-Common CLI options:
+### CLI reference
 
 ```bash
-# Discover settings and preview planned run count without running trials
+# Discover settings and preview planned trial runs without executing them
 untried run --dry-run
 
-# Allow specific settings on the command line and cap trial count
+# Allow specific variables on the command line and cap total runs
 untried run --allow PAYMENT_MODE --max-runs 5
 
-# Pass extra arguments to pytest during Watch
+# Run against another project's virtual environment
+untried run /path/to/project --python /path/to/project/.venv/bin/python
+
+# Forward arguments to pytest during Watch
 untried run -- -k billing
 
-# JSON output for CI pipelines (exit code 1 on project crashes by default)
+# Machine-readable JSON output for CI
 untried run --format json --fail-on crash
+
+# Re-display the last saved run (.untried/last_run.json)
+untried report --format text
 ```
 
-## Safety and limits
+### Trial outcome labels
 
-`untried` is designed to be conservative, but trying alternative configuration values executes real project code. Know what it protects and what it does **not** protect:
+A failure under an untried setting is not always a defect in application code; a test may rightly assert default behavior. `untried` classifies each outcome neutrally and never labels a result a bug:
 
-- **Opt-in allowlist:** Only settings listed in `safe_to_try` (or `--allow`) are ever tried.
-- **Hard sensitive denylist:** Settings whose names or values look like secrets, credentials, tokens, URLs, IP addresses, or hostnames are never tried—even if listed in `safe_to_try`—and their values are redacted in memory before writing trace files or `.untried/last_run.json`.
-- **Default network blocking — and what it does NOT stop:** During trials, `untried` patches Python's `socket` module (`connect`, `connect_ex`, `sendto`, `create_connection`) to block IPv4/IPv6 network connections while leaving `AF_UNIX` sockets working for Python/pytest internals. This guard does **not** stop:
-  - External subprocesses spawned by your code or tests (such as `curl`, `git`, `psql`, or other binaries)
-  - Native C/Rust extensions that call OS `connect(2)` syscalls directly without going through Python's `socket` module
-  - Local filesystem writes, deletions, or local file-backed database changes (e.g. SQLite)
-  - Local Unix domain sockets (`AF_UNIX`) or other OS IPC side effects
-- **Failure classification is not a bug verdict:** `untried` reports unhandled exceptions inside project code (`CRASH IN PROJECT CODE` / `CRASH AT IMPORT/COLLECTION`) separately from failed assertions in test code (`TEST ASSERTION FAILED`). A test assertion failure often just means the test rightly asserts default behavior. Neither is called a bug.
-- **Flaky tests:** Selected tests are re-run with the original environment first; tests that fail baseline are marked `FLAKY BASELINE (not blamed)`.
-- **Self-setting tests:** Tests that set or clear the variable themselves (e.g. via `monkeypatch.setenv` or an autouse `conftest.py` fixture) mask the injected value and are reported as `COULD NOT TRY` instead of a pass.
-- **v0.1 scope limits:** Environment variables only (`os.environ`, `os.getenv`, `pydantic-settings`). Feature flag services, config files (`.env`, YAML, JSON, TOML), multi-setting combinations, non-Python languages, web dashboards, and AI models are out of scope.
+| Outcome | Meaning |
+| --- | --- |
+| `CRASH IN PROJECT CODE` | Unhandled exception originating inside project source code. |
+| `CRASH AT IMPORT/COLLECTION` | Unhandled exception raised while importing project modules with the new value. |
+| `TEST ASSERTION FAILED` | `AssertionError` or `pytest.fail` raised inside a test file. |
+| `COULD NOT TRY` | The test (or a fixture) set or cleared the variable itself, hiding the injected value. |
+| `FLAKY BASELINE (not blamed)` | Re-running with the original environment failed, so the new value is not blamed. |
+| `NETWORK BLOCKED` | Code tried to open an IPv4/IPv6 socket and hit the default network guard. |
+| `TIMED OUT` | The trial subprocess exceeded `timeout_seconds`. |
+| `PASSED` | The selected test ran with the injected value and passed. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Completed with no outcomes matching `--fail-on`. |
+| `1` | Findings matched `--fail-on` (`crash` by default, or `any-failure` / `untried`). |
+| `2` | Invalid configuration, missing saved report, or CLI usage error. |
+
+## Safety model and limits
+
+Trying alternative settings runs real code, so `untried` enforces strict defaults and documents where those defaults stop:
+
+- Opt-in allowlist: only settings explicitly named in `safe_to_try` or `--allow` are tried.
+- Sensitive denylist: variables whose names or values look like secrets, tokens, credentials, URLs, IP addresses, or hostnames are blocked even if listed in `safe_to_try`. Their values are redacted in memory before writing temporary trace files or `.untried/last_run.json`.
+- Import-time reads: each untried value runs in a fresh `pytest` process so module-level `os.getenv(...)` reads pick up the new value. When a setting is read at import time, `untried` selects tests that transitively import that module (or all collected tests if the module is imported globally) and states the selection method in the report.
+- What network blocking does not stop: during trials, `untried` patches Python's `socket` module (`connect`, `connect_ex`, `sendto`, `create_connection`) to block `AF_INET` and `AF_INET6` while keeping `AF_UNIX` working for Python and `pytest` internals. This does **not** stop external subprocesses (`curl`, `git`, database CLIs), native C or Rust extensions calling OS `connect(2)` directly, local filesystem writes or SQLite edits, or local Unix sockets and IPC side effects.
+- v0.1 scope: environment variables only (`os.environ`, `os.getenv`, `pydantic-settings`). Feature flag services, config files (`.env`, YAML, JSON, TOML), multi-setting combinations, other languages, dashboards, and AI models are out of scope.
 
 ## Real-world evaluation
 
-See [docs/findings.md](docs/findings.md) for the reproducible results of running `untried` on five pinned open-source Python projects (`flask`, `rich`, `click`, `structlog`, `typer`) via `uv run python scripts/eval_oss.py`, including false alarms and projects where it found nothing. See [docs/design.md](docs/design.md) for architecture details.
+We ran `untried` on five pinned open-source Python libraries (`flask`, `rich`, `click`, `structlog`, and `typer`, covering 36,204 tests total) using a repeatable script:
 
-## Development
+```bash
+uv run python scripts/eval_oss.py
+```
+
+Across those five mature libraries, Watch changed zero test results, `untried` separated 68 `rich` snapshot assertion failures from crashes, detected autouse `conftest.py` overrides as `could_not_try`, and found **0 crashes in project code**. Full results, false alarms, and projects where nothing turned up are documented in [docs/findings.md](docs/findings.md). Architecture details are in [docs/design.md](docs/design.md).
+
+## Contributing
+
+Contributions are welcome, especially bug reports from real application services, static-analysis improvements, and CLI polish. See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and check the [open issues](https://github.com/Ojasvi-Poonia/untried/issues) for starter tasks.
 
 ```bash
 uv sync

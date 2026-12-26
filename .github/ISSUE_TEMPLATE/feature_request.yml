@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose an improvement to static analysis, runtime watching, or the CLI
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What configuration pattern or workflow does untried miss today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected behavior and any safety considerations.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Real-world example
+      description: Link to a real Python project or paste a small code example.

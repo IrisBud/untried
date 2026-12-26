@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a bug, false alarm, or unexpected failure in untried
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe what you ran and what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Code snippet, config ([tool.untried] / .untried.toml), and command used.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Actual vs expected output
+      description: Paste relevant terminal or JSON output (redact any secrets first).
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "Python 3.12, macOS / Ubuntu, untried 0.1.0, pytest 9.x"
+    validations:
+      required: true
